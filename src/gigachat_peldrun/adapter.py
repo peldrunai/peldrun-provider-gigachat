@@ -300,24 +300,49 @@ def _detect_image_mime(image_bytes: bytes, hint: Optional[str] = None) -> str:
 
 def _sanitize_parameters_for_gigachat(params: Any) -> Any:
     """
-    Recursively strip non-whitelisted `format` values from a JSON schema.
+    Recursively sanitize a JSON schema for GigaChat's strict validator.
 
-    Idempotent. Safe to call on non-dict inputs (returns them unchanged).
-    Never mutates the input — returns a fresh dict/list every time.
+    GigaChat enforces two non-standard constraints that break otherwise
+    valid OpenAI-compatible tool schemas:
+
+      1. The ``format`` field on any parameter must be one of:
+         ``date``, ``date-time``, ``time``. Any other value (most
+         commonly ``uri`` on URL parameters) is rejected with a 422.
+         Fix: drop the format hint entirely; the model treats the
+         parameter as a plain string.
+
+      2. Any schema node with ``"type": "object"`` MUST carry an
+         explicit ``"properties"`` key, even if it is an empty dict.
+         This is triggered when Pydantic generates a schema for
+         ``Dict[str, Any]`` or ``Mapping[str, Any]`` parameters —
+         the resulting schema has ``additionalProperties`` but no
+         ``properties``, which GigaChat rejects with:
+             422 Field 'properties.<name>.properties' is missing
+         Fix: inject ``"properties": {}`` whenever ``type == "object"``
+         and ``properties`` is absent.
+
+    The function is idempotent and never mutates its input — it always
+    returns a fresh dict/list. Safe to call on non-dict inputs.
     """
     if isinstance(params, list):
         return [_sanitize_parameters_for_gigachat(item) for item in params]
     if not isinstance(params, dict):
         return params
-
     result = dict(params)
 
-    # Drop the format hint if it is not in GigaChat's whitelist.
+    # --- Constraint #2: enforce 'properties' on every 'type': 'object' ---
+    # This MUST run BEFORE recursing into 'properties', so that a nested
+    # object that is itself missing 'properties' gets the empty dict
+    # injected before we try to iterate its children.
+    if result.get("type") == "object" and "properties" not in result:
+        result["properties"] = {}
+
+    # --- Constraint #1: strip non-whitelisted 'format' values ---
     fmt = result.get("format")
     if isinstance(fmt, str) and fmt not in _GIGACHAT_ALLOWED_FORMATS:
         result.pop("format", None)
 
-    # Recurse into common schema sub-structures.
+    # --- Recurse into common schema sub-structures ---
     if isinstance(result.get("properties"), dict):
         result["properties"] = {
             key: _sanitize_parameters_for_gigachat(val)
@@ -331,6 +356,10 @@ def _sanitize_parameters_for_gigachat(params: Any) -> Any:
                 _sanitize_parameters_for_gigachat(sub)
                 for sub in result[union_key]
             ]
+    # additionalProperties can itself be a schema (not just a boolean).
+    ap = result.get("additionalProperties")
+    if isinstance(ap, dict):
+        result["additionalProperties"] = _sanitize_parameters_for_gigachat(ap)
 
     return result
 
